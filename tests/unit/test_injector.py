@@ -35,6 +35,11 @@ class TestInjector:
     def uut(self, provider):
         return Injector(provider)
 
+    def test_custom_registry_without_autoinjection_support(self, uut):
+        with uut as injector:
+            assert injector is uut
+        assert uut.is_closed()
+
     def test_create_scoped_injector_with_env(self, uut):
         app = uut.scoped("app", env="testing")
         assert app.env == "testing"

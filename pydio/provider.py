@@ -23,6 +23,7 @@ class Provider(IUnboundFactoryRegistry):
     def __init__(self):
         self._lock = threading.Lock()
         self._unbound_factories = {}
+        self._autoinjections = {}
 
     def _check_key_availability(self, key, env):
         found = self._unbound_factories.get(key, {}).get(env)
@@ -37,11 +38,21 @@ class Provider(IUnboundFactoryRegistry):
     def get(self, key, env=None):
         """See :meth:`IUnboundFactoryRegistry.get`."""
         with self._lock:
-            envs = self._unbound_factories.get(key, {})
-            found = envs.get(env)
-            if found is None and env is not None:
-                return envs.get(None)
-            return found
+            return self._get(key, env)
+
+    def _get(self, key, env):
+        envs = self._unbound_factories.get(key, {})
+        return envs.get(env, envs.get(None))
+
+    def _get_autoinjections(self, scope, env):
+        # Only scan opted-in registrations. An environment override can
+        # shadow an automatic default with a lazy factory or a constant.
+        with self._lock:
+            return [
+                (key, factory.is_awaitable())
+                for (key, _), factory in self._autoinjections.items()
+                if factory.scope == scope and self._get(key, env) is factory
+            ]
 
     def has_awaitables(self):
         """See :meth:`IUnboundFactoryRegistry.has_awaitables`."""
@@ -61,8 +72,10 @@ class Provider(IUnboundFactoryRegistry):
                 for env, unbound_factory in envs.items():
                     self._check_key_availability(key, env)
                     self._unbound_factories.setdefault(key, {})[env] = unbound_factory
+                    if (key, env) in provider._autoinjections:
+                        self._autoinjections[key, env] = unbound_factory
 
-    def register_func(self, key, func, scope=None, env=None):
+    def register_func(self, key, func, scope=None, env=None, *, autoinject=False):
         """Register user factory function.
 
         :param key:
@@ -81,12 +94,18 @@ class Provider(IUnboundFactoryRegistry):
 
         :param env:
             Optional environment to be assigned
+
+        :param autoinject:
+            If true, create the object when entering the matching injector
+            context. By default, factories only run on an explicit injection.
+            Use ``async with`` for coroutine and async generator factories.
         """
         with self._lock:
             self._check_key_availability(key, env)
-            self._unbound_factories.setdefault(key, {})[env] = _unbound_factories.UnboundFunctionFactory(
-                func, key, scope=scope, env=env
-            )
+            factory = _unbound_factories.UnboundFunctionFactory(func, key, scope=scope, env=env)
+            self._unbound_factories.setdefault(key, {})[env] = factory
+            if autoinject:
+                self._autoinjections[key, env] = factory
 
     def register_instance(self, key, value, scope=None, env=None):
         """Same as :meth:`register_func`, but for registration of constant
@@ -101,7 +120,7 @@ class Provider(IUnboundFactoryRegistry):
                 value, scope=scope, env=env
             )
 
-    def provides(self, key, scope=None, env=None):
+    def provides(self, key, scope=None, env=None, *, autoinject=False):
         """Same as :meth:`register_func`, but to be used as a decorator.
 
         Here's an example:
@@ -115,10 +134,34 @@ class Provider(IUnboundFactoryRegistry):
             @provider.provides('spam')
             def make_spam():
                 return 'give me more spam'
+
+        Use ``autoinject=True`` for resources such as event listeners that
+        need to run for the lifetime of a scope, even if nothing requests
+        them directly. The factory starts on context entry and is cleaned
+        up on exit just like an explicitly injected factory.
+
+        .. testcode::
+
+            from pydio.api import Injector
+
+            events = []
+
+            @provider.provides('listener', scope='app', autoinject=True)
+            def listen():
+                events.append('started')
+                try:
+                    yield
+                finally:
+                    events.append('stopped')
+
+            with Injector(provider) as root:
+                with root.scoped('app'):
+                    assert events == ['started']
+                assert events == ['started', 'stopped']
         """
 
         def decorator(func):
-            self.register_func(key, func, scope=scope, env=env)
+            self.register_func(key, func, scope=scope, env=env, autoinject=autoinject)
             return func
 
         return decorator

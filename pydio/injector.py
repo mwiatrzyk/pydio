@@ -10,6 +10,7 @@
 # ---------------------------------------------------------------------------
 import asyncio
 import inspect
+import sys
 import threading
 import typing
 import weakref
@@ -44,11 +45,35 @@ class Injector(IInjector):
         self._child_injectors: typing.List[Injector] = []
         self.__parent = None
 
+    def _autoinjections(self):
+        # Custom factory registries only have to implement get() and has_awaitables().
+        get_autoinjections = getattr(self._provider, "_get_autoinjections", None)
+        return get_autoinjections(self._scope, self._env) if get_autoinjections is not None else ()
+
+    def __enter__(self):
+        try:
+            for key, is_async in self._autoinjections():
+                if is_async:
+                    raise TypeError(f"Use 'async with' to autoinject {key!r}")
+                self.inject(key)
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
+        return self
+
+    async def __aenter__(self):
+        try:
+            for key, is_async in self._autoinjections():
+                instance = self.inject(key)
+                if is_async:
+                    await instance
+        except BaseException:
+            await self.__aexit__(*sys.exc_info())
+            raise
+        return self
+
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is None:
-            self.close()
-        else:
-            self._do_close(exc_type, exc, tb)
+        self._do_close(exc_type, exc, tb, synchronous=True)
 
     async def __aexit__(self, exc_type, exc, tb):
         if exc_type is None:
@@ -118,13 +143,13 @@ class Injector(IInjector):
         """See :meth:`pydio.base.IInjector.close`."""
         return self._do_close()
 
-    def _do_close(self, exc_type=None, exc=None, tb=None) -> Optional[Awaitable[None]]:
+    def _do_close(self, exc_type=None, exc=None, tb=None, *, synchronous=False) -> Optional[Awaitable[None]]:
         if self._provider is not None:
             with self._lock:
                 provider = self._provider
                 awaitables = []
                 for child in list(self._child_injectors):
-                    maybe_awaitable = child._do_close(exc_type, exc, tb)
+                    maybe_awaitable = child._do_close(exc_type, exc, tb, synchronous=synchronous)
                     if maybe_awaitable is not None:
                         awaitables.append(maybe_awaitable)
                 first_exc_raised = None
@@ -136,7 +161,9 @@ class Injector(IInjector):
                     except Exception as e:
                         if first_exc_raised is None:
                             first_exc_raised = e
-                if provider.has_awaitables():
+                # An async registration in a different scope should not make
+                # an otherwise synchronous context return an unawaited close.
+                if awaitables or (not synchronous and provider.has_awaitables()):
 
                     async def do_async_close(awaitables):
                         self._provider = None
